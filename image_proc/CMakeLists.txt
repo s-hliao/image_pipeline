@@ -97,6 +97,19 @@ install(TARGETS image_proc_exe
   RUNTIME DESTINATION bin
 )
 
+# Standalone rectify node
+ament_auto_add_executable(rectify_node_exe
+  src/rectify_node.cpp
+)
+target_link_libraries(rectify_node_exe
+  rectify
+)
+set_target_properties(rectify_node_exe PROPERTIES OUTPUT_NAME rectify_node)
+
+install(TARGETS rectify_node_exe
+  RUNTIME DESTINATION lib/${PROJECT_NAME}
+)
+
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
   ament_lint_auto_find_test_dependencies()

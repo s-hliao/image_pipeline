@@ -34,6 +34,7 @@
 #include <cv_bridge/cv_bridge.h>
 #include <image_geometry/pinhole_camera_model.h>
 #include <image_transport/image_transport.hpp>
+#include <sensor_msgs/image_encodings.hpp>
 
 #include <thread>
 #include <memory>
@@ -54,6 +55,7 @@ RectifyNode::RectifyNode(const rclcpp::NodeOptions & options)
   subscribeToCamera();
 }
 
+
 // Handles (un)subscribing when clients (un)subscribe
 void RectifyNode::subscribeToCamera()
 {
@@ -73,82 +75,141 @@ void RectifyNode::subscribeToCamera()
       this, std::placeholders::_1, std::placeholders::_2), "raw");
   // }
 }
-
 void RectifyNode::imageCb(
   const sensor_msgs::msg::Image::ConstSharedPtr & image_msg,
   const sensor_msgs::msg::CameraInfo::ConstSharedPtr & info_msg)
 {
-  TRACEPOINT(
-    image_proc_rectify_init,
-    static_cast<const void *>(this),
-    static_cast<const void *>(&(*image_msg)),
-    static_cast<const void *>(&(*info_msg)));
+  RCLCPP_INFO(this->get_logger(), "[Debug] Callback triggered. Image: valid, CameraInfo: valid");
 
-  if (pub_rect_.getNumSubscribers() < 1) {
-    TRACEPOINT(
-      image_proc_rectify_fini,
-      static_cast<const void *>(this),
-      static_cast<const void *>(&(*image_msg)),
-      static_cast<const void *>(&(*info_msg)));
+  // Publisher exists
+  RCLCPP_INFO(this->get_logger(), "[Debug] Publisher subscribers: %zu", pub_rect_.getNumSubscribers());
 
+  // Convert ROS image to OpenCV
+  cv::Mat image;
+  try {
+    cv_bridge::CvImageConstPtr cv_ptr = cv_bridge::toCvCopy(image_msg, sensor_msgs::image_encodings::BGR8);
+    image = cv_ptr->image;
+    RCLCPP_INFO(this->get_logger(),
+                "[Debug] Image converted to OpenCV (rows=%d cols=%d)", image.rows, image.cols);
+  } catch (cv_bridge::Exception& e) {
+    RCLCPP_ERROR(this->get_logger(), "cv_bridge exception: %s", e.what());
     return;
   }
 
-  // Verify camera is actually calibrated
-  if (info_msg->k[0] == 0.0) {
-    RCLCPP_ERROR(
-      this->get_logger(), "Rectified topic '%s' requested but camera publishing '%s' "
-      "is uncalibrated", pub_rect_.getTopic().c_str(), sub_camera_.getInfoTopic().c_str());
-    TRACEPOINT(
-      image_proc_rectify_fini,
-      static_cast<const void *>(this),
-      static_cast<const void *>(&(*image_msg)),
-      static_cast<const void *>(&(*info_msg)));
-    return;
-  }
+  RCLCPP_INFO(this->get_logger(),
+            "[Debug] Camera model initialized from CameraInfo (w=%u h=%u)",
+            info_msg->width, info_msg->height);
 
-  // If zero distortion, just pass the message along
-  bool zero_distortion = true;
+  RCLCPP_INFO(this->get_logger(),
+    "[Debug] Camera K: [%f %f %f; %f %f %f; %f %f %f]",
+    info_msg->k[0], info_msg->k[1], info_msg->k[2],
+    info_msg->k[3], info_msg->k[4], info_msg->k[5],
+    info_msg->k[6], info_msg->k[7], info_msg->k[8]);
 
+  RCLCPP_INFO(this->get_logger(), "[Debug] Distortion coefficients D (size=%zu):", info_msg->d.size());
   for (size_t i = 0; i < info_msg->d.size(); ++i) {
-    if (info_msg->d[i] != 0.0) {
-      zero_distortion = false;
-      break;
-    }
+      RCLCPP_INFO(this->get_logger(), "  D[%zu] = %f", i, info_msg->d[i]);
   }
 
-  // This will be true if D is empty/zero sized
-  if (zero_distortion) {
-    pub_rect_.publish(image_msg);
-    TRACEPOINT(
-      image_proc_rectify_fini,
-      static_cast<const void *>(this),
-      static_cast<const void *>(&(*image_msg)),
-      static_cast<const void *>(&(*info_msg)));
+
+
+  // Initialize camera model from CameraInfo
+  model_.fromCameraInfo(info_msg);
+  RCLCPP_INFO(this->get_logger(), "[Debug] Camera model initialized from CameraInfo");
+
+cv::Matx33d K = model_.intrinsicMatrix();  // K
+cv::Matx34d P = model_.projectionMatrix(); // P
+RCLCPP_INFO(get_logger(), "[Debug] Camera K: [%f %f %f; %f %f %f; %f %f %f]",
+            K(0,0), K(0,1), K(0,2),
+            K(1,0), K(1,1), K(1,2),
+            K(2,0), K(2,1), K(2,2));
+
+RCLCPP_INFO(get_logger(), "[Debug] Camera P: [%f %f %f %f; %f %f %f %f; %f %f %f %f]",
+            P(0,0), P(0,1), P(0,2), P(0,3),
+            P(1,0), P(1,1), P(1,2), P(1,3),
+            P(2,0), P(2,1), P(2,2), P(2,3));
+
+
+
+  // Resize if necessary
+  if (image.rows != info_msg->height || image.cols != info_msg->width) {
+    RCLCPP_INFO(this->get_logger(),
+                "[Debug] Resizing image from (%d,%d) to match CameraInfo (%u,%u)",
+                image.rows, image.cols, info_msg->width, info_msg->height);
+    cv::resize(image, image, cv::Size(info_msg->width, info_msg->height));
+    RCLCPP_INFO(this->get_logger(), "[Debug] Resize complete");
+  }
+
+  // Rectify
+  // Get rectification maps from the camera model
+  cv::Mat map1, map2;
+  RCLCPP_INFO(this->get_logger(), "[Debug] Image type before rectify: %d", image.type());
+  
+  try {
+    // Get the rectification maps
+    cv::Size image_size(info_msg->width, info_msg->height);
+    
+    // Get camera matrices
+    cv::Mat K(3, 3, CV_64F);
+    cv::Mat D(info_msg->d.size(), 1, CV_64F);
+    cv::Mat R(3, 3, CV_64F);
+    cv::Mat P(3, 4, CV_64F);
+    
+    // Fill K matrix
+    for (int i = 0; i < 9; i++) {
+      K.at<double>(i) = info_msg->k[i];
+    }
+    
+    // Fill D matrix
+    for (size_t i = 0; i < info_msg->d.size(); i++) {
+      D.at<double>(i) = info_msg->d[i];
+    }
+    
+    // Fill R matrix
+    for (int i = 0; i < 9; i++) {
+      R.at<double>(i) = info_msg->r[i];
+    }
+    
+    // Fill P matrix
+    for (int i = 0; i < 12; i++) {
+      P.at<double>(i) = info_msg->p[i];
+    }
+    
+    RCLCPP_INFO(this->get_logger(), "[Debug] Computing rectification maps");
+    
+    // Compute rectification maps
+    cv::initUndistortRectifyMap(K, D, R, P(cv::Rect(0,0,3,3)), image_size, CV_32FC1, map1, map2);
+    
+    RCLCPP_INFO(this->get_logger(), "[Debug] Applying remap");
+    
+    // Apply rectification
+    cv::Mat rect;
+    cv::remap(image, rect, map1, map2, interpolation);
+    
+    RCLCPP_INFO(this->get_logger(), "[Debug] Rectification complete (rect: %dx%d type=%d)", 
+                rect.rows, rect.cols, rect.type());
+    
+    if (rect.empty()) {
+      RCLCPP_ERROR(this->get_logger(), "Rectified image is empty");
+      return;
+    }
+
+    // Publish rectified image
+    sensor_msgs::msg::Image::SharedPtr rect_msg =
+      cv_bridge::CvImage(image_msg->header, sensor_msgs::image_encodings::BGR8, rect).toImageMsg();
+    pub_rect_.publish(rect_msg);
+    RCLCPP_INFO(this->get_logger(), "[Debug] Rectified image published");
+    
+  } catch (cv::Exception& e) {
+    RCLCPP_ERROR(this->get_logger(), "OpenCV exception during rectification: %s", e.what());
+    return;
+  } catch (std::exception& e) {
+    RCLCPP_ERROR(this->get_logger(), "Exception during rectification: %s", e.what());
     return;
   }
-
-  // Update the camera model
-  model_.fromCameraInfo(info_msg);
-
-  // Create cv::Mat views onto both buffers
-  const cv::Mat image = cv_bridge::toCvShare(image_msg)->image;
-  cv::Mat rect;
-
-  // Rectify and publish
-  model_.rectifyImage(image, rect, interpolation);
-
-  // Allocate new rectified image message
-  sensor_msgs::msg::Image::SharedPtr rect_msg =
-    cv_bridge::CvImage(image_msg->header, image_msg->encoding, rect).toImageMsg();
-  pub_rect_.publish(rect_msg);
-
-  TRACEPOINT(
-    image_proc_rectify_fini,
-    static_cast<const void *>(this),
-    static_cast<const void *>(&(*image_msg)),
-    static_cast<const void *>(&(*info_msg)));
 }
+
+
 
 }  // namespace image_proc
 
